@@ -331,7 +331,18 @@ async function pushRuns() {
 }
 
 const [mode = "once", arg] = process.argv.slice(2);
-if (mode === "check") {
+if (mode === "push") {
+  // Send logged cycles to the hosted app. No model call, no transaction.
+  await pushRuns();
+  console.log("pushed recent cycles to", env.HALTER_INGEST_URL ?? "(no HALTER_INGEST_URL set)");
+} else if (mode === "close-all") {
+  // Close every position in the paddock through Halter. No model call; orders are transactions.
+  const log = { orders: [] };
+  for (const sym of ["BTC", "ETH"]) {
+    const r = await closePosition({ market: sym }, log).catch((e) => ({ error: String(e.shortMessage ?? e.message).split(/\r?\n/)[0] }));
+    console.log(sym, JSON.stringify(r));
+  }
+} else if (mode === "check") {
   // Tool layer only: chain reads and eth_call previews. No model call, no transaction.
   const show = (k, v) => console.log(`${k}:`, JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x)));
   show("read_paddock", await readPaddock());
@@ -344,6 +355,7 @@ if (mode === "check") {
   }
 } else if (mode === "loop") {
   const every = Math.max(5, Number(arg ?? 20));
+  await pushRuns(); // the hosted app keeps pushed cycles in memory, so refill it on every start
   console.log(`agent: a cycle every ${every} min, Halter ${H}`);
   for (;;) {
     try { await cycle(); } catch (e) { console.error("cycle failed:", e.message); }
