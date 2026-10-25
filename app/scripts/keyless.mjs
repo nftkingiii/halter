@@ -127,6 +127,21 @@ if (mode === "setup") {
   console.log(`  account ${dep.owner} perps equity ${formatEther(eq)}`);
 }
 
+if (mode === "caps") {
+  // Arena paddock for the rules engine: BTC, ETH, SOL at $2,500 each, 5x account leverage,
+  // $80/day loss cap, 30 days. The guard line stays at 1.5x maintenance.
+  const H = dep.keyless?.authority;
+  if (!H || !(await pub.getCode({ address: H }))) throw new Error("activate first");
+  for (const sym of ["BTC", "ETH", "SOL"]) {
+    await send(dep, `allow ${sym}, cap $2500`, owner, { address: H, abi, functionName: "setPool", args: [POOLS[sym], parseEther("2500")] });
+  }
+  const now = Math.floor(Date.now() / 1000);
+  await send(dep, "set paddock (5x, $80/day, 30d)", owner, {
+    address: H, abi, functionName: "setMandate",
+    args: [{ expiresAt: BigInt(now + 30 * 86400), maxLeverageX100: 500, dailyLossCap: parseEther("80"), guardHealthBps: 15000, guardReduceBps: 5000, guardSlippageBps: 100 }],
+  });
+}
+
 if (mode === "subscribe") {
   // The chain calls the operator's onEvent each EpochTick; the delegated code runs the guard.
   const H = dep.keyless?.authority;

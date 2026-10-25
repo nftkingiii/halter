@@ -42,6 +42,30 @@
       "hash": "0xdefd7fa2a162293b373dbb77cab2b0c69898fa2cc6600ba95cf32fb8ea726b95",
       "block": 31632802,
       "from": "0xa7770b44A07f3a931Cb30Ae2601a52d01f16b580"
+    },
+    {
+      "label": "allow BTC, cap $2500",
+      "hash": "0xbef637fe0d61af2038ea2da3604f69582461651c025e8b2d96a509562bef50cf",
+      "block": 32541608,
+      "from": "0xa7770b44A07f3a931Cb30Ae2601a52d01f16b580"
+    },
+    {
+      "label": "allow ETH, cap $2500",
+      "hash": "0x30850bb8e5ab13a5a8e9196a8bc052dd56ebc3be96d294c244905c6dc9d6202f",
+      "block": 32541621,
+      "from": "0xa7770b44A07f3a931Cb30Ae2601a52d01f16b580"
+    },
+    {
+      "label": "allow SOL, cap $2500",
+      "hash": "0xde78cabbbd17d1d75a8019bcbef84a8af532cb88705761b48cc31ee9ce49e18e",
+      "block": 32541633,
+      "from": "0xa7770b44A07f3a931Cb30Ae2601a52d01f16b580"
+    },
+    {
+      "label": "set paddock (5x, $80/day, 30d)",
+      "hash": "0x6532f07388bee9cd0eaf0ff470dad7e1a2b5e7afd88c305c4b82119561a76a3f",
+      "block": 32541644,
+      "from": "0xa7770b44A07f3a931Cb30Ae2601a52d01f16b580"
     }
   ],
   "implementation": "0x5a186a5b9e4c671d91f72ebb91c541e69ba24113",

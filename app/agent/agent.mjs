@@ -5,6 +5,8 @@
 //   node agent/agent.mjs once                 one decision cycle
 //   node agent/agent.mjs loop 20              a cycle every 20 minutes
 //   node agent/agent.mjs once "note to agent" adds an operator note to the cycle
+//   node agent/agent.mjs rules 5              model-free strategy, a check every 5 minutes
+//   node agent/agent.mjs rules-dry            print the strategy's indicators, no orders
 //
 // Needs ANTHROPIC_API_KEY in ~/halter/.env (never committed, never pasted in chat).
 import Anthropic from "@anthropic-ai/sdk";
@@ -13,7 +15,7 @@ import { decodeEventLog, parseAbi, parseEther, formatEther } from "viem";
 import { env, ADDR, pub, owner, agent, wallet, halterArtifact, poolAbi, bankAbi, loadDeployment } from "../scripts/lib.mjs";
 
 const MODEL = "claude-sonnet-5-5";
-const MAX_ORDER_USD = 200; // hard ceiling on what the tool layer will even pass to Halter
+const MAX_ORDER_USD = 2500; // hard ceiling on what the tool layer will even pass to Halter
 const MAX_TURNS = 10;
 const REASONS = ["None", "Revoked", "Expired", "NotAgent", "PoolNotAllowed", "NotDreamDexPool", "MarketRestricted", "NotionalCap", "LeverageCap", "DailyLossCap", "StaleMark"];
 
@@ -330,15 +332,138 @@ async function pushRuns() {
   }
 }
 
+// ---------------------------------------------------------------- rules engine
+// A model-free strategy that trades through the same Halter path. Picked by backtest on
+// 90 days of Coinbase 1h candles (60 days to choose, 30 held out); trend-following on
+// 15m lost in every variant, so this fades stretched hourly moves instead:
+//   enter when the last closed hour is 2.5 sd beyond its 20-hour mean and RSI(14) agrees
+//   (below 30 for a long, above 70 for a short); exit at the mean, at a 2.5 x ATR stop,
+//   or after 12 hours. Size so the stop costs RISK of equity.
+const RULES = { markets: ["BTC", "ETH", "SOL"], n: 20, k: 2.5, rsiEdge: 30, stopAtr: 2.5, maxHours: 12, risk: 0.02, maxLevPerTrade: 3 };
+const rulesFile = new URL("./data/rules-state.json", import.meta.url);
+const rstate = existsSync(rulesFile) ? JSON.parse(readFileSync(rulesFile, "utf8")) : { lastBar: {}, pos: {}, closes: [] };
+const saveRules = () => writeFileSync(rulesFile, JSON.stringify(rstate, null, 2));
+
+async function hourly(sym) {
+  const r = await fetch(`https://api.exchange.coinbase.com/products/${sym}-USD/candles?granularity=3600`, { headers: { "user-agent": "halter-agent" } });
+  const j = await r.json();
+  if (!Array.isArray(j)) throw new Error(`coinbase ${sym}: ${JSON.stringify(j).slice(0, 80)}`);
+  const now = Date.now() / 1000;
+  return j.map((c) => ({ t: c[0], l: c[1], h: c[2], o: c[3], c: c[4] })).filter((c) => c.t + 3600 <= now).sort((a, b) => a.t - b.t);
+}
+async function livePrice(sym) {
+  try { return Number((await (await fetch(`https://api.exchange.coinbase.com/products/${sym}-USD/ticker`, { headers: { "user-agent": "halter-agent" } })).json()).price); }
+  catch { const i = await marketInfo(sym); return i.ok ? usd(i.mark) : null; }
+}
+function indicators(cs) {
+  const n = RULES.n, w = cs.slice(-n).map((x) => x.c), mean = w.reduce((a, b) => a + b) / n;
+  const sd = Math.sqrt(w.reduce((a, b) => a + (b - mean) ** 2, 0) / n);
+  let a = cs[0].h - cs[0].l, g = 0, l = 0;
+  cs.forEach((c, i) => {
+    if (!i) return;
+    const p = cs[i - 1].c, tr = Math.max(c.h - c.l, Math.abs(c.h - p), Math.abs(c.l - p));
+    a = (a * 13 + tr) / 14; g = (g * 13 + Math.max(c.c - p, 0)) / 14; l = (l * 13 + Math.max(p - c.c, 0)) / 14;
+  });
+  const last = cs.at(-1);
+  return { t: last.t, close: last.c, mean, z: (last.c - mean) / sd, rsi: l === 0 ? 100 : 100 - 100 / (1 + g / l), atr: a };
+}
+
+async function rulesCycle() {
+  const started = new Date();
+  const log = { started: started.toISOString(), model: "rules v1 (no model)", halter: H, note: null, steps: [], orders: [], usage: { input: 0, output: 0 } };
+  const say = (s) => log.steps.push({ say: s });
+  const pad = await readPaddock();
+  const allowed = Object.fromEntries(pad.allowed_markets.map((m) => [m.market, m]));
+  let newBar = false;
+
+  for (const sym of RULES.markets) {
+    const m = allowed[sym];
+    if (!m) continue;
+    const cs = await hourly(sym);
+    const ind = indicators(cs);
+    const px = await livePrice(sym);
+    const held = rstate.pos[sym];
+
+    // exits first; a reducing order always passes Halter's caps
+    if (m.position !== "flat") {
+      const p = held ?? (rstate.pos[sym] = { dir: m.position.startsWith("long") ? 1 : -1, entryRef: px, stop: m.position.startsWith("long") ? px - RULES.stopAtr * ind.atr : px + RULES.stopAtr * ind.atr, openedAt: Date.now(), adopted: true });
+      const why = p.dir > 0 && px <= p.stop || p.dir < 0 && px >= p.stop ? "stop"
+        : p.dir > 0 && px >= ind.mean || p.dir < 0 && px <= ind.mean ? "back at the mean"
+        : Date.now() - p.openedAt > RULES.maxHours * 3600_000 ? `held ${RULES.maxHours}h` : null;
+      if (why) {
+        const r = await closePosition({ market: sym }, log).catch((e) => ({ error: String(e.shortMessage ?? e.message).split(/\r?\n/)[0] }));
+        log.steps.push({ tool: "close_position", input: { market: sym }, result: r });
+        const pnl = ((px - p.entryRef) / p.entryRef) * p.dir * 100;
+        say(`Closed ${sym} ${p.dir > 0 ? "long" : "short"} (${why}): reference ${p.entryRef.toFixed(2)} → ${px.toFixed(2)}, ${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}% on price.`);
+        if (r.result === "placed") { delete rstate.pos[sym]; rstate.closes.push(Date.now()); }
+      }
+      continue;
+    }
+    if (held) delete rstate.pos[sym]; // flat on chain: forget stale state
+
+    // entries only once per newly closed hour
+    if (rstate.lastBar[sym] === ind.t) continue;
+    rstate.lastBar[sym] = ind.t;
+    newBar = true;
+    const dir = ind.z <= -RULES.k && ind.rsi < RULES.rsiEdge ? 1 : ind.z >= RULES.k && ind.rsi > 100 - RULES.rsiEdge ? -1 : 0;
+    const line = `${sym}: hour close ${ind.close.toFixed(2)}, 20h mean ${ind.mean.toFixed(2)}, z ${ind.z.toFixed(2)}, RSI ${ind.rsi.toFixed(0)}`;
+    if (!dir) { say(`${line}. No setup (needs |z| ≥ ${RULES.k} with RSI past ${RULES.rsiEdge}/${100 - RULES.rsiEdge}).`); continue; }
+
+    const stopFrac = (RULES.stopAtr * ind.atr) / px;
+    const others = pad.allowed_markets.reduce((t, x) => t + x.position_usd, 0);
+    const size = Math.floor(Math.min(
+      (pad.equity_usd * RULES.risk) / stopFrac,
+      pad.equity_usd * RULES.maxLevPerTrade,
+      m.cap_usd * 0.95,
+      pad.equity_usd * pad.max_account_leverage * 0.9 - others,
+      MAX_ORDER_USD,
+    ));
+    if (size < 15) { say(`${line}. Setup ${dir > 0 ? "long" : "short"}, but only $${size} fits the paddock; skipped.`); continue; }
+    const input = { market: sym, side: dir > 0 ? "buy" : "sell", usd_size: size, order_type: "market" };
+    const r = await placeOrder(input, log).catch((e) => ({ error: String(e.shortMessage ?? e.message).split(/\r?\n/)[0] }));
+    log.steps.push({ tool: "place_order", input, result: r });
+    if (r.result === "placed") {
+      rstate.pos[sym] = { dir, entryRef: px, stop: px - dir * RULES.stopAtr * ind.atr, openedAt: Date.now() };
+      say(`${line}. Stretched ${dir > 0 ? "down" : "up"}: opened a $${size} ${dir > 0 ? "long" : "short"} to fade it. Stop ${rstate.pos[sym].stop.toFixed(2)}, exit at the mean or after ${RULES.maxHours}h.`);
+    } else say(`${line}. Setup ${dir > 0 ? "long" : "short"} $${size}, not placed: ${r.reason ?? r.error}.`);
+  }
+  saveRules();
+
+  // a run record for each new hour or any order, so the app's Agent tab isn't flooded
+  if (!newBar && !log.orders.length) return;
+  const weekStart = (() => { const d = new Date(); d.setUTCHours(14, 0, 0, 0); while (d.getUTCDay() !== 1 || d > new Date()) d.setUTCDate(d.getUTCDate() - 1); return d.getTime(); })();
+  const wk = rstate.closes.filter((t) => t >= weekStart);
+  say(`Equity $${pad.equity_usd}. Closes this Arena week by the rules engine: ${wk.length}, on ${new Set(wk.map((t) => new Date(t).toISOString().slice(0, 10))).size} day(s).`);
+  log.finished = new Date().toISOString();
+  log.cost_usd = 0;
+  const dir = new URL("./runs/", import.meta.url);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(new URL(`${started.toISOString().replace(/[:.]/g, "-")}.json`, dir), JSON.stringify(log, (k, v) => (typeof v === "bigint" ? v.toString() : v), 2));
+  for (const s of log.steps) if (s.say) console.log(`${started.toISOString().slice(0, 16)} ${s.say}`);
+  await pushRuns();
+}
+
 const [mode = "once", arg] = process.argv.slice(2);
-if (mode === "push") {
+if (mode === "rules") {
+  // Model-free strategy loop: checks every N minutes (default 5), trades through Halter.
+  const every = Math.max(1, Number(arg ?? 5));
+  await pushRuns();
+  console.log(`rules engine: a check every ${every} min, Halter ${H}`, JSON.stringify(RULES));
+  for (;;) {
+    try { await rulesCycle(); } catch (e) { console.error("rules cycle failed:", String(e.message).split(/\r?\n/)[0]); }
+    await new Promise((r) => setTimeout(r, every * 60_000));
+  }
+} else if (mode === "rules-dry") {
+  // Indicators only: no order, no state change.
+  for (const sym of RULES.markets) { const ind = indicators(await hourly(sym)); console.log(sym, JSON.stringify(ind), "live", await livePrice(sym)); }
+} else if (mode === "push") {
   // Send logged cycles to the hosted app. No model call, no transaction.
   await pushRuns();
   console.log("pushed recent cycles to", env.HALTER_INGEST_URL ?? "(no HALTER_INGEST_URL set)");
 } else if (mode === "close-all") {
   // Close every position in the paddock through Halter. No model call; orders are transactions.
   const log = { orders: [] };
-  for (const sym of ["BTC", "ETH"]) {
+  for (const sym of RULES.markets) {
     const r = await closePosition({ market: sym }, log).catch((e) => ({ error: String(e.shortMessage ?? e.message).split(/\r?\n/)[0] }));
     console.log(sym, JSON.stringify(r));
   }
