@@ -2,7 +2,7 @@ import { Fragment, type ReactNode } from "react";
 import { EXPLORER } from "../config";
 import type { AgentRun } from "../data";
 
-/** Bold and bullet lists only, built as React nodes: the agent's text is never injected as HTML. */
+/** Bold, bullet lists and pipe tables only, built as React nodes: the agent's text is never injected as HTML. */
 function bold(text: string): ReactNode[] {
   return text.split(/(\*\*[^*]+\*\*)/g).map((part, i) =>
     part.startsWith("**") && part.endsWith("**") ? <b key={i}>{part.slice(2, -2)}</b> : <Fragment key={i}>{part}</Fragment>,
@@ -16,6 +16,15 @@ function Said({ text }: { text: string }) {
         const lines = b.split("\n");
         if (lines.every((l) => /^\s*[-*] /.test(l))) {
           return <ul key={i}>{lines.map((l, j) => <li key={j}>{bold(l.replace(/^\s*[-*] /, ""))}</li>)}</ul>;
+        }
+        if (lines.length >= 2 && lines.every((l) => /^\s*\|.*\|\s*$/.test(l)) && /^[\s|:-]+$/.test(lines[1])) {
+          const cells = (l: string) => l.trim().slice(1, -1).split("|").map((c) => c.trim());
+          return (
+            <table key={i} className="said-table">
+              <thead><tr>{cells(lines[0]).map((c, j) => <th key={j}>{bold(c)}</th>)}</tr></thead>
+              <tbody>{lines.slice(2).map((l, r) => <tr key={r}>{cells(l).map((c, j) => <td key={j}>{bold(c)}</td>)}</tr>)}</tbody>
+            </table>
+          );
         }
         return <p key={i}>{bold(b)}</p>;
       })}
