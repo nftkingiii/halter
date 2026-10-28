@@ -175,6 +175,7 @@ async function sendOrder(sym, order, oneBase, input, log) {
         limit_price: usd(order.price), tx: hash,
       };
   log.orders.push({ input, ...out });
+  await trackOrder(sym, input, out).catch(() => {});
   return out;
 }
 
@@ -209,28 +210,28 @@ const tools = [
   strict("preview_order", "Ask Halter on chain whether an order would be allowed, without sending it.", ORDER_PROPS, ["market", "side", "usd_size", "order_type"]),
   strict("place_order", "Send an order through Halter. Halter checks it against the paddock on chain; a blocked order is recorded with its reason and nothing is traded.", ORDER_PROPS, ["market", "side", "usd_size", "order_type"]),
   strict("close_position", "Close the whole position in one market with a reducing market order through Halter.", { market: ORDER_PROPS.market }, ["market"]),
+  strict("read_signals", "Read the strategy's signals for BTC, ETH and SOL, computed in code from Coinbase hourly candles: z-score against the 20-hour mean, RSI(14), any setup with a suggested size and stop, and for open positions whether to exit now.", {}, []),
 ];
 
 const SYSTEM = `You trade a dreamDEX perpetual futures account on Somnia's Hideki testnet (paper USDso, no real money).
 You never hold the account's keys. Every order goes through Halter, a contract that enforces the owner's paddock on chain: allowed markets, a notional cap per market, an account leverage cap, a daily loss cap, and an end date. Orders outside the paddock are refused on chain and recorded.
 
-Your strategy (small, rule-based, explainable):
-- Use read_market's recent_marks (one sample per cycle, newest last) and mid_price. A trend is "up" when the last 3 samples each rise and the latest mid is above the oldest of them; "down" is the mirror; anything else is "flat".
-- No position and a clear up or down trend: open one position in that direction for 15 to 25 USD with a market order. At most one new position per cycle, and never more than the paddock allows.
-- Holding a position: close it with close_position when it is about +1% in profit or -1% in loss against entry_price (use mid_price), or when the trend has turned against it.
-- Fewer than 3 recorded samples, or a flat trend: do nothing and say what you are waiting for.
-- On this testnet the order book usually sits a few tenths of a percent away from the mark price. That gap is normal here; judge entries and exits on mid_price, not on the gap.
-- A placed order reports limit_price: the worst price it would accept, not the price it filled at. Don't describe it as the fill. The real entry shows up as entry_price in read_paddock next cycle.
+Your strategy is hourly mean reversion on BTC, ETH and SOL, chosen by backtest (trend-following on short bars lost money on these markets; fading stretched hourly moves was the only family that held up on data it wasn't tuned on). read_signals computes it for you:
+- Entry: a closed hour at least 2 standard deviations from its 20-hour mean, with RSI(14) below 30 (buy) or above 70 (sell). read_signals reports this as setup with suggested_usd_size, already sized so the stop costs about 2% of equity.
+- Exit: exit_now is set when the price is back at the mean, the stop is hit, or the position is over 12 hours old. Close with close_position.
+- Follow the signals. You may skip or shrink an entry for a concrete reason you state (for example the order book is far from the live price, or the market's mark is stale), but never enlarge one and never trade without a setup. A setup is offered once per hour.
+- A placed order reports limit_price: the worst price it would accept, not the fill. The real entry shows up as entry_price in read_paddock.
 
 Each cycle:
-1. Call read_paddock, then read_market for BTC and ETH.
-2. Apply the strategy. Preview before you place. Respect the paddock; if the operator asks for something outside it, explain that Halter will refuse it rather than looking for a way around.
-3. Finish with a short plain summary: what you saw, what you did, and why.`;
+1. Call read_signals.
+2. For every exit_now, close that position. For every setup, preview the order at suggested_usd_size as a market order, then place it if Halter allows it.
+3. Respect the paddock; if the operator asks for something outside it, explain that Halter will refuse it rather than looking for a way around.
+4. Finish with a short plain summary: what you saw, what you did, and why.`;
 
 // Hideki sometimes answers a read with a transient error whose "data" is null, which
 // viem then fails to format. Reads are safe to retry; orders are never retried here,
 // because a retry could send a second transaction.
-const READS = new Set(["read_paddock", "read_market", "preview_order"]);
+const READS = new Set(["read_paddock", "read_market", "preview_order", "read_signals"]);
 async function runTool(name, input, log) {
   if (!READS.has(name)) return runToolOnce(name, input, log);
   for (let attempt = 1; ; attempt++) {
@@ -252,6 +253,7 @@ async function runToolOnce(name, input, log) {
     case "preview_order": return previewOrder(input);
     case "place_order": return placeOrder(input, log);
     case "close_position": return closePosition(input, log);
+    case "read_signals": return readSignals();
     default: throw new Error(`unknown tool ${name}`);
   }
 }
@@ -339,7 +341,7 @@ async function pushRuns() {
 //   enter when the last closed hour is 2.5 sd beyond its 20-hour mean and RSI(14) agrees
 //   (below 30 for a long, above 70 for a short); exit at the mean, at a 2.5 x ATR stop,
 //   or after 12 hours. Size so the stop costs RISK of equity.
-const RULES = { markets: ["BTC", "ETH", "SOL"], n: 20, k: 2.5, rsiEdge: 30, stopAtr: 2.5, maxHours: 12, risk: 0.02, maxLevPerTrade: 3 };
+const RULES = { markets: ["BTC", "ETH", "SOL"], n: 20, k: 2, rsiEdge: 30, stopAtr: 2.5, maxHours: 12, risk: 0.02, maxLevPerTrade: 3 };
 const rulesFile = new URL("./data/rules-state.json", import.meta.url);
 const rstate = existsSync(rulesFile) ? JSON.parse(readFileSync(rulesFile, "utf8")) : { lastBar: {}, pos: {}, closes: [] };
 const saveRules = () => writeFileSync(rulesFile, JSON.stringify(rstate, null, 2));
@@ -366,6 +368,51 @@ function indicators(cs) {
   });
   const last = cs.at(-1);
   return { t: last.t, close: last.c, mean, z: (last.c - mean) / sd, rsi: l === 0 ? 100 : 100 - 100 / (1 + g / l), atr: a };
+}
+
+/** The strategy's view of each market for the model: setups, sizes and exits, computed in code. */
+const lastSignals = {};
+async function readSignals() {
+  const pad = await readPaddock();
+  const markets = [];
+  for (const sym of RULES.markets) {
+    const m = pad.allowed_markets.find((x) => x.market === sym);
+    if (!m) continue;
+    const ind = indicators(await hourly(sym));
+    const px = await livePrice(sym);
+    lastSignals[sym] = { atr: ind.atr, t: ind.t };
+    const base = { market: sym, live_price: px, hour_close: ind.close, mean_20h: Number(ind.mean.toFixed(4)), z: Number(ind.z.toFixed(2)), rsi: Math.round(ind.rsi) };
+    if (m.position !== "flat") {
+      const long = m.position.startsWith("long");
+      const p = rstate.pos[sym] ?? (rstate.pos[sym] = { dir: long ? 1 : -1, entryRef: px, stop: long ? px - RULES.stopAtr * ind.atr : px + RULES.stopAtr * ind.atr, openedAt: Date.now(), adopted: true });
+      const exit = p.dir > 0 && px <= p.stop || p.dir < 0 && px >= p.stop ? "stop hit"
+        : p.dir > 0 && px >= ind.mean || p.dir < 0 && px <= ind.mean ? "back at the mean"
+        : Date.now() - p.openedAt > RULES.maxHours * 3600_000 ? `held over ${RULES.maxHours}h` : null;
+      markets.push({ ...base, position: m.position, position_usd: m.position_usd, entry_reference: p.entryRef, stop: Number(p.stop.toFixed(4)), hours_held: Number(((Date.now() - p.openedAt) / 3600_000).toFixed(1)), exit_now: exit });
+      continue;
+    }
+    delete rstate.pos[sym];
+    const dir = ind.z <= -RULES.k && ind.rsi < RULES.rsiEdge ? 1 : ind.z >= RULES.k && ind.rsi > 100 - RULES.rsiEdge ? -1 : 0;
+    const used = rstate.lastBar[sym] === ind.t; // one entry per closed hour
+    const stopFrac = (RULES.stopAtr * ind.atr) / px;
+    const others = pad.allowed_markets.reduce((t, x) => t + x.position_usd, 0);
+    const size = Math.floor(Math.min((pad.equity_usd * RULES.risk) / stopFrac, pad.equity_usd * RULES.maxLevPerTrade, m.cap_usd * 0.95, pad.equity_usd * pad.max_account_leverage * 0.9 - others, MAX_ORDER_USD));
+    markets.push({ ...base, position: "flat", setup: dir && !used ? (dir > 0 ? "buy" : "sell") : null, ...(dir && used ? { note: "already traded this hour's setup" } : {}), ...(dir && !used ? { suggested_usd_size: size, stop_if_opened: Number((px - dir * RULES.stopAtr * ind.atr).toFixed(4)) } : {}) });
+  }
+  saveRules();
+  return { equity_usd: pad.equity_usd, daily_loss_cap_usd: pad.daily_loss_cap_usd, max_account_leverage: pad.max_account_leverage, markets };
+}
+
+/** Keep the strategy state in step with orders the model sends. */
+async function trackOrder(sym, input, out) {
+  if (out.result !== "placed" || !RULES.markets.includes(sym)) return;
+  if (input.close) { delete rstate.pos[sym]; rstate.closes.push(Date.now()); }
+  else if (!rstate.pos[sym] && lastSignals[sym]) {
+    const dir = input.side === "buy" ? 1 : -1, px = await livePrice(sym);
+    rstate.pos[sym] = { dir, entryRef: px, stop: px - dir * RULES.stopAtr * lastSignals[sym].atr, openedAt: Date.now() };
+    rstate.lastBar[sym] = lastSignals[sym].t;
+  }
+  saveRules();
 }
 
 async function rulesCycle() {
@@ -395,7 +442,6 @@ async function rulesCycle() {
         log.steps.push({ tool: "close_position", input: { market: sym }, result: r });
         const pnl = ((px - p.entryRef) / p.entryRef) * p.dir * 100;
         say(`Closed ${sym} ${p.dir > 0 ? "long" : "short"} (${why}): reference ${p.entryRef.toFixed(2)} → ${px.toFixed(2)}, ${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}% on price.`);
-        if (r.result === "placed") { delete rstate.pos[sym]; rstate.closes.push(Date.now()); }
       }
       continue;
     }
@@ -455,7 +501,7 @@ if (mode === "rules") {
   }
 } else if (mode === "rules-dry") {
   // Indicators only: no order, no state change.
-  for (const sym of RULES.markets) { const ind = indicators(await hourly(sym)); console.log(sym, JSON.stringify(ind), "live", await livePrice(sym)); }
+  console.log(JSON.stringify(await readSignals(), null, 1));
 } else if (mode === "push") {
   // Send logged cycles to the hosted app. No model call, no transaction.
   await pushRuns();

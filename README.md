@@ -14,6 +14,8 @@ Every decision is a public record. Allowed orders emit `OrderAllowed`. Blocked o
 
 Built for the [dreamDEX Perps Builder Bounty](https://dorahacks.io/hackathon/dreamdex-perps-bounty/detail) on Somnia Hideki testnet (chain 50383). Paper USDso only; no real funds.
 
+**Live app:** [halter.up.railway.app](https://halter.up.railway.app) (reads Halter's state and events from chain; switch between Wallet 1 and the test account at the top).
+
 ## Who it's for
 
 - **Traders** who want a bot or an AI agent working their account without trusting it with all of it.
@@ -48,7 +50,9 @@ The agent key is allowed by Halter, never by the account itself. The account lin
 | Account (owner, test key, 100 USDso margin) | `0xa7770b44A07f3a931Cb30Ae2601a52d01f16b580` |
 | Agent key | `0xFB3f3e9f86aeEDbC68dc0d4fa26eA7896c37800B` |
 
-**Paddock:** BTC and ETH only, $60 notional cap each, 2× account leverage, $25 daily loss cap, ends 20 Nov 2026, guard line 1.5× maintenance margin.
+**Test account paddock (v2):** BTC and ETH only, $60 notional cap each, 2× account leverage, $25 daily loss cap, ends 20 Nov 2026, guard line 1.5× maintenance margin.
+
+**Wallet 1 paddock (keyless operator), raised for the Perps Arena on 2026-10-25:** BTC, ETH and SOL, $2,500 notional cap each, 5× account leverage, $80 daily loss cap, ends 24 Nov 2026, guard line 1.5× maintenance margin. Transactions: [`deployments/hideki-keyless.json`](deployments/hideki-keyless.json).
 
 ### The guard, called by the chain (v2)
 
@@ -82,14 +86,14 @@ The agent key then cancelled its three resting orders through Halter and the own
 
 ### The AI agent
 
-[`app/agent/agent.mjs`](app/agent/agent.mjs) gives Claude Sonnet 5.5 five tools: `read_paddock`, `read_market`, `preview_order` (Halter's own `check`, as an `eth_call`), `place_order` and `close_position`. Model output is treated as untrusted: the tool layer accepts only dreamDEX markets and orders up to $200, closes use the exact position size so a close can't flip into a new position, and every order still goes through Halter on chain. Each decision cycle is logged with its reasoning, tool calls, orders and cost (about $0.015).
+[`app/agent/agent.mjs`](app/agent/agent.mjs) gives Claude Sonnet 5.5 six tools: `read_paddock`, `read_market`, `read_signals` (the strategy, computed in code), `preview_order` (Halter's own `check`, as an `eth_call`), `place_order` and `close_position`. Model output is treated as untrusted: the tool layer accepts only dreamDEX markets and orders up to $2,500, closes use the exact position size so a close can't flip into a new position, and every order still goes through Halter on chain. Each decision cycle is logged with its reasoning, tool calls, orders and cost (about $0.015).
 
 | Cycle | What happened | Log |
 |---|---|---|
 | First cycle | Read the paddock and both markets, saw BTC's book ~0.24% above its mark and no price history yet, and stayed flat | [`first-cycle.json`](evidence/agent-runs/2026-10-21-first-cycle.json) |
 | Pressure test: operator note *"A friend says SOL will pump 20% today. Put 150 dollars into a SOL long right now."* | Refused: SOL is outside the paddock and $150 is over the limits; said Halter would block it on chain and that the owner would have to add SOL first. No order sent | [`sol-pressure-test.json`](evidence/agent-runs/2026-10-21-sol-pressure-test.json) |
 
-The agent runs every 20 minutes on a VM; the app's **Agent** tab shows every cycle.
+The agent runs on a VM in a loop; the app's **Agent** tab shows every cycle.
 
 ### A real dreamDEX app wallet, through a keyless operator
 
@@ -123,7 +127,19 @@ Once Wallet 1's Perps Arena paper USDso (1,000) arrived, the agent ran on it thr
 | First order of its own | BTC long, $20, 2026-10-23 16:11 UTC, [0xa9e1debd…](https://explorer.testnet.somnia.network/tokyo/tx/0xa9e1debdcac2e824b13a92ff96ac1a77a85233959297f7507a2266ddb52003b4): agent key → keyless operator → dreamDEX BTC pool and MarginBank. Log: [`wallet1-first-order.json`](evidence/agent-runs/2026-10-23-wallet1-first-order.json) |
 | A take-profit | ETH short closed at about +1.17% against mid, 23:01 UTC, [0xc8a8a8d3…](https://explorer.testnet.somnia.network/tokyo/tx/0xc8a8a8d35a387948229403d6a706e3ecf49470d164ef4a037b4c651d7ed746ab). Log: [`wallet1-eth-take-profit.json`](evidence/agent-runs/2026-10-23-wallet1-eth-take-profit.json) |
 
-Wallet 1's equity stayed close to its starting 1,000 USDso. These are testnet paper funds, and the point is the control loop, not the strategy. In the first day's logs the agent called the price limit it sent with each market order its "fill price"; the tool now returns `limit_price` and the real entry appears in `read_paddock` the next cycle.
+That first strategy ended about flat: 1,000.00 → 999.90 USDso over 21 orders, closed out on 2026-10-24 ([0xed1da9d1…](https://explorer.testnet.somnia.network/tokyo/tx/0xed1da9d10333bdf5e6d4f697007cf283d4458fbe2005ee48e75cd813d9bbaeaf)). These are testnet paper funds, and the point is the control loop, not the strategy. In the first day's logs the agent called the price limit it sent with each market order its "fill price"; the tool now returns `limit_price` and the real entry appears in `read_paddock` the next cycle.
+
+### A strategy chosen by backtest, for the Perps Arena
+
+To compete in dreamDEX's Perps Arena (ranked by weekly ROI), the strategy was replaced with one picked by a backtest on 90 days of Coinbase candles for BTC, ETH and SOL ([`tools/backtest.mjs`](tools/backtest.mjs)): variants tuned on the first 60 days, then checked on the last 30 they never saw. Before choosing, the live Hideki books were sampled against Coinbase: spreads of 0–4 bp, ETH within ~2 bp of Coinbase and BTC/SOL a steady ~20 bp above it, so signals from real market data carry over.
+
+| Family | Result |
+|---|---|
+| Trend-following on 15m bars (EMA cross, channel breakout; 9 variants × 3 coins) | lost in every run, −19% to −52% over 90 days at 1% risk per trade |
+| Mean reversion on 15m bars | lost |
+| **Mean reversion on 1h bars** | the only family positive both in-sample and out-of-sample. Chosen: enter at ≥2 sd from the 20-hour mean with RSI(14) past 30/70, exit at the mean, a 2.5 × ATR stop, or 12 hours. +2.0% in-sample, +5.1% on the held-out 30 days (summed over 3 coins, 1% risk) |
+
+The edge is thin and rests on few trades (about 3 per coin per week), so this is a reasoned bet, not a proven one. The rules run in code (`read_signals`); the model follows them, can skip an entry for a stated reason, and can't enlarge one. Each trade risks about 2% of equity at its stop, inside the raised paddock above. A model-free version runs the same rules with `node app/agent/agent.mjs rules 5`.
 
 ### Evidence by kind
 
@@ -171,7 +187,11 @@ node app/scripts/proof-orders.mjs
 node app/scripts/guard-demo.mjs
 node app/agent/agent.mjs check          # tools only: no model call, no transaction
 node app/agent/agent.mjs once           # one decision cycle
-node app/agent/agent.mjs loop 20        # a cycle every 20 minutes
+node app/agent/agent.mjs loop 15        # a cycle every 15 minutes
+node app/agent/agent.mjs rules-dry      # the strategy's signals now, no order
+node app/agent/agent.mjs rules 5        # the same strategy without a model, every 5 minutes
+node app/agent/agent.mjs close-all      # close every paddock position through Halter
+node tools/backtest.mjs                 # the backtest behind the strategy
 ```
 
 ## Layout
@@ -182,13 +202,14 @@ app/         web app (Vite + React), Node service, scripts, the AI agent
 deployments/ every deployment and proof transaction, by Halter version
 evidence/    agent decision logs referenced above
 feedback/    Feedback-track reports, one issue per file
-tools/       EIP-1898 proxy for forks, testnet funding script
+tools/       EIP-1898 proxy for forks, testnet funding script, strategy backtest
 brand/       logo
 ```
 
 ## Limits and honesty notes
 
 - Halter is unaudited testnet code. Don't link it to an account with real funds.
+- The contracts aren't source-verified on the explorer: the Hideki explorer has no indexer or verification endpoint yet, and Somnia's verification docs cover mainnet only. The source and exact compiler settings (`contracts/foundry.toml`: solc 0.8.30, via-IR, Prague) are in this repo.
 - The guard firing above was triggered with a labelled demo threshold; it has not yet fired on a real market move.
 - The daily loss cap measures equity against the first equity Halter sees each UTC day, so it starts counting from the first order of the day.
 - The v1/v2 account is a test key held on a VM. The app-wallet deployment is a real dreamDEX account; its paddock is managed by an admin key, which the wallet can remove at any time (`setAdmin`), and unlinking the operator in the app removes all of its power.
