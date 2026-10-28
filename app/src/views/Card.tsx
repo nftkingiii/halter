@@ -98,7 +98,7 @@ export function CardView({ acct, live, events }: { acct: Account; live: LiveStat
             <button className="btn ghost" disabled>Draft a post on X</button>
           )}
           <p className="muted small" style={{ margin: 0 }}>
-            Counts include Halter v1 and v2 on Hideki testnet. The X button opens a draft in a new tab; nothing posts until you send it.
+            Counts cover {acct.halterLabel}{acct.versions.length > 1 ? ` (Halter ${acct.versions.join(" and ")})` : ""} on Hideki testnet. The X button opens a draft in a new tab; nothing posts until you send it.
           </p>
         </div>
       </div>
