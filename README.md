@@ -14,7 +14,7 @@ Every decision is a public record. Allowed orders emit `OrderAllowed`. Blocked o
 
 Built for the [dreamDEX Perps Builder Bounty](https://dorahacks.io/hackathon/dreamdex-perps-bounty/detail) on Somnia Hideki testnet (chain 50383). Paper USDso only; no real funds.
 
-**Live app:** [halter.up.railway.app](https://halter.up.railway.app) (reads Halter's state and events from chain; switch between Wallet 1 and the test account at the top).
+**Demo video:** [youtu.be/fJ-3MhcmkLk](https://youtu.be/fJ-3MhcmkLk) · **Live app:** [halter.up.railway.app](https://halter.up.railway.app) (reads Halter's state and events from chain; switch between Wallet 1 and the test account at the top).
 
 ## Who it's for
 
@@ -222,10 +222,21 @@ Reports in [`feedback/`](feedback/), one issue per file:
 1. [Hideki RPC rejects EIP-1898 block parameters, so Foundry forks and anvil can't start](feedback/01-hideki-rpc-rejects-eip1898-block-params.md) (major, API)
 2. [eth_getLogs is capped at 1,000 blocks with a non-standard error code, undocumented](feedback/02-hideki-rpc-getlogs-1000-block-cap-nonstandard-error.md) (normal, API)
 3. [Link a Bot rejects contract operators that the protocol and dreamDEX's own StopRegistry use](feedback/03-app-link-a-bot-rejects-contract-operators.md) (normal, app)
+4. [New explorer: one visit to a `/tokyo` link turns the home page into an empty "no public RPC" screen, and it stays that way](feedback/04-explorer-tokyo-link-makes-home-a-dead-end.md) (normal, explorer)
+5. [Explorer: EIP-7702 (type-4) transaction pages don't show the authorization list](feedback/05-explorer-eip7702-tx-hides-authorization-list.md) (normal, explorer)
+6. [Explorer: a Reactivity callback is shown as an ordinary transaction "from" the subscription owner](feedback/06-explorer-reactivity-callback-shown-as-owner-tx.md) (normal, explorer)
+
+Each report has exact steps, expected and actual results, screenshots from a clean browser profile ([`feedback/img/`](feedback/img/), taken by [`tools/explorer-shots.mjs`](tools/explorer-shots.mjs)) and RPC read-backs where relevant.
 
 ## X posts
 
-To be added (2–3 posts tagging @DreamDEXSomnia).
+- https://x.com/NFTKINGIII/status/2112831481789792477
+- https://x.com/NFTKINGIII/status/2112951313180836324
+- https://x.com/NFTKINGIII/status/2113851306213281929
+
+## Demo video
+
+[youtu.be/fJ-3MhcmkLk](https://youtu.be/fJ-3MhcmkLk) (2:36, narrated, captioned): the live app, the paddock and guard, blocked orders, the explorer proofs, the keyless operator and the agent.
 
 ## License
 
